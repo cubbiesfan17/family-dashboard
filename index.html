@@ -945,14 +945,36 @@ function parseICS(txt) {
         }
       }
     } else {
-      // Non-recurring — only add if on or after today
-      if (baseStart && baseStart >= EXPAND_FROM) {
+      // Non-recurring — add if on/after today, or if an all-day event that started earlier is still running
+      if (baseStart && (baseStart >= EXPAND_FROM || (baseEnd && baseEnd > EXPAND_FROM))) {
         evts.push({ sm, start: baseStart, end: baseEnd, allDay });
       }
     }
   });
 
-  return evts;
+  // Multi-day events: show on every day they cover, not just the first.
+  //  - all-day events: DTEND is exclusive, one entry per day
+  //  - timed events that run past midnight: first day keeps its real times,
+  //    later days get a "continued" entry that displays "Until <end time>"
+  const out = [];
+  const midnight = (d, add) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + (add || 0));
+  evts.forEach(ev => {
+    if (!ev.start || !ev.end || !(ev.end > ev.start)) { out.push(ev); return; }
+    const firstDay = midnight(ev.start);
+    // last day the event touches (an end at exactly midnight belongs to the previous day)
+    const lastDay = midnight(new Date(ev.end.getTime() - 1));
+    const days = Math.round((lastDay - firstDay) / 86400000) + 1;
+    if (days <= 1) { out.push(ev); return; }
+    for (let i = 0; i < days; i++) {
+      const d = midnight(ev.start, i);
+      const next = midnight(ev.start, i + 1);
+      if (next <= EXPAND_FROM || d > EXPAND_TO) continue; // skip days already past or far out
+      if (ev.allDay) out.push({ ...ev, start: d, end: next });
+      else if (i === 0) out.push(ev);
+      else out.push({ ...ev, start: d, continued: true });
+    }
+  });
+  return out;
 }
 
 async function fetchICS(rawUrl) {
@@ -1089,8 +1111,9 @@ function updateTodayHolidayBadge() {
 }
 // End Holiday Engine
 
-function fmtTimeRange(start, end) {
+function fmtTimeRange(start, end, continued) {
   const f = d => { const h = d.getHours(), mn = String(d.getMinutes()).padStart(2,'0'); return { t: (h % 12 || 12) + ':' + mn, ap: h < 12 ? 'AM' : 'PM' }; };
+  if (continued && end) { const e = f(end); return 'Until ' + e.t + ' ' + e.ap; }
   const a = f(start);
   if (!end || !(end > start)) return a.t + ' ' + a.ap;
   const b = f(end);
@@ -1115,7 +1138,7 @@ function renderCol(evts, colorClass) {
     const current = !ev.allDay && ev.start <= now && ev.end && ev.end >= now;
     let ts = 'All day';
     if (!ev.allDay && ev.start) {
-      ts = fmtTimeRange(ev.start, ev.end);
+      ts = fmtTimeRange(ev.start, ev.end, ev.continued);
     }
     return '<div class="event-item' + (past ? ' past' : '') + (next ? ' next' : '') + (current ? ' current' : '') + (ev.isHoliday ? ' holiday' : '') + (ev.isBirthday ? ' birthday' : '') + '">' +
       '<span class="event-time">' + ts + '</span>' +
@@ -1192,7 +1215,7 @@ function renderColMultiDay(evts, view) {
       const isCurrent = isToday && !ev.allDay && ev.start <= now && ev.end && ev.end >= now;
       let ts = 'All day';
       if (!ev.allDay && ev.start) {
-        ts = fmtTimeRange(ev.start, ev.end);
+        ts = fmtTimeRange(ev.start, ev.end, ev.continued);
       }
       html += '<div class="event-item' + (isPast && isToday ? ' past' : '') + (isCurrent ? ' current' : '') + (ev.isHoliday ? ' holiday' : '') + (ev.isBirthday ? ' birthday' : '') + '">' +
         '<span class="event-time">' + ts + '</span>' +

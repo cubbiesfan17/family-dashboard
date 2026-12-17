@@ -1288,7 +1288,11 @@ setInterval(matchScheduleHeightToWeather, 60000);
 
 // ════ ICS CALENDAR ENGINE (ported from home dashboard) ════
 function parseICS(txt,person,color){
-  const pd=(v)=>{if(!v)return null;const c=v.replace(/[TZ]/g,'');if(c.length===8)return new Date(c.slice(0,4),c.slice(4,6)-1,c.slice(6,8));if(v.endsWith('Z'))return new Date(Date.UTC(+c.slice(0,4),c.slice(4,6)-1,+c.slice(6,8),+c.slice(8,10)||0,+c.slice(10,12)||0));const iso=c.slice(0,4)+'-'+c.slice(4,6)+'-'+c.slice(6,8)+'T'+(c.slice(8,10)||'00')+':'+(c.slice(10,12)||'00')+':00';try{const cd=new Date(new Date(iso).toLocaleString('en-US',{timeZone:'America/Chicago'}));return new Date(new Date(iso).getTime()+(new Date(iso)-cd));}catch{return new Date(iso);}};
+  const tzOffsetMs=(ts,tz)=>{const f=new Intl.DateTimeFormat('en-US',{timeZone:tz,hourCycle:'h23',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit'});const o={};f.formatToParts(new Date(ts)).forEach(x=>{o[x.type]=x.value;});return Date.UTC(+o.year,o.month-1,+o.day,+o.hour,+o.minute,+o.second)-Math.floor(ts/1000)*1000;};
+  const zoned=(y,mo,d,h,mi,tz)=>{const guess=Date.UTC(y,mo,d,h,mi);let t=guess-tzOffsetMs(guess,tz);t=guess-tzOffsetMs(t,tz);return new Date(t);};
+  // pd(value, tzid): all-day -> local date; ...Z -> UTC; otherwise wall-clock time in the event's TZID
+  // (floating times with no TZID are treated as America/Chicago).
+  const pd=(v,tzid)=>{if(!v)return null;const c=v.replace(/[TZ]/g,'');if(c.length===8)return new Date(+c.slice(0,4),c.slice(4,6)-1,+c.slice(6,8));if(v.endsWith('Z'))return new Date(Date.UTC(+c.slice(0,4),c.slice(4,6)-1,+c.slice(6,8),+c.slice(8,10)||0,+c.slice(10,12)||0));try{return zoned(+c.slice(0,4),c.slice(4,6)-1,+c.slice(6,8),+c.slice(8,10)||0,+c.slice(10,12)||0,tzid||'America/Chicago');}catch(e){return zoned(+c.slice(0,4),c.slice(4,6)-1,+c.slice(6,8),+c.slice(8,10)||0,+c.slice(10,12)||0,'America/Chicago');}};
   const parseRRule=(s)=>{if(!s)return null;const r={};s.split(';').forEach(p=>{const[k,v]=p.split('=');r[k.trim()]=v?v.trim():'';});return r;};
   const DOW={SU:0,MO:1,TU:2,WE:3,TH:4,FR:5,SA:6};
   const NOW=new Date();const EXPAND_FROM=new Date(NOW);EXPAND_FROM.setHours(0,0,0,0);const EXPAND_TO=new Date(NOW);EXPAND_TO.setDate(EXPAND_TO.getDate()+45);
@@ -1296,7 +1300,7 @@ function parseICS(txt,person,color){
     const rr=parseRRule(rrule);if(!rr||!rr.FREQ)return[];
     const freq=rr.FREQ,interval=parseInt(rr.INTERVAL||'1',10),count=rr.COUNT?parseInt(rr.COUNT,10):null,until=rr.UNTIL?pd(rr.UNTIL):null,byDay=rr.BYDAY?rr.BYDAY.split(',').map(s=>s.trim()):null;
     const durMs=(be&&bs)?(be-bs):0;
-    const exSet=new Set((exdates||[]).map(d=>{const x=pd(d);return x?x.toDateString():null;}).filter(Boolean));
+    const exSet=new Set((exdates||[]).map(d=>{const x=(d instanceof Date)?d:pd(d);return x?x.toDateString():null;}).filter(Boolean));
     const results=[];let cur=new Date(bs),n=0,iter=0;
     while(iter++<5000){
       if(until&&cur>until)break;if(count!==null&&n>=count)break;if(cur>EXPAND_TO)break;
@@ -1311,13 +1315,30 @@ function parseICS(txt,person,color){
     return results;
   }
   const evts=[];txt=txt.replace(/\r\n[ \t]/g,'').replace(/\r/g,'');
-  txt.split('BEGIN:VEVENT').slice(1).forEach(b=>{
+  const blocks=txt.split('BEGIN:VEVENT').slice(1);
+  // Pass 1: find occurrences of recurring events that were MOVED or CANCELLED. Calendars
+  // (iCloud, SportsEngine) express these as a separate VEVENT with RECURRENCE-ID (moved) or
+  // STATUS:CANCELLED, rather than deleting the original slot — so the original date must be
+  // excluded from the series, or the event keeps showing on its old day.
+  const skipByUid={};
+  const hdr=(b,k)=>{const m=b.match(new RegExp('(?:^|\\n)('+k+'[^:\\n]*):([^\\n]+)',''));return m?{params:m[1],val:m[2].trim()}:null;};
+  const tzOf=h=>{const m=h&&h.params.match(/TZID=([^;:]+)/i);return m?m[1].replace(/^"|"$/g,''):null;};
+  blocks.forEach(b=>{
+    const uid=hdr(b,'UID'),rid=hdr(b,'RECURRENCE-ID');
+    if(uid&&rid){const d=pd(rid.val,tzOf(rid));if(d){(skipByUid[uid.val]=skipByUid[uid.val]||[]).push(d);}}
+  });
+  blocks.forEach(b=>{
     const gv=k=>{const m=b.match(new RegExp('(?:^|\\n)'+k+'[^:\\n]*:([^\\n]+)',''));return m?m[1].trim():'';};
-    const sm=gv('SUMMARY'),ds=gv('DTSTART'),de=gv('DTEND');if(!sm)return;
-    const allDay=ds.replace(/[^0-9]/g,'').length===8;const baseStart=pd(ds),baseEnd=pd(de);
+    const sm=gv('SUMMARY');if(!sm)return;
+    if(/^CANCELLED$/i.test(gv('STATUS')))return;
+    const hs=hdr(b,'DTSTART'),he=hdr(b,'DTEND');
+    const ds=hs?hs.val:'',de=he?he.val:'';
+    const allDay=ds.replace(/[^0-9]/g,'').length===8;const baseStart=pd(ds,tzOf(hs)),baseEnd=pd(de,tzOf(he)||tzOf(hs));
+    const uid=hdr(b,'UID');
     const exdates=[];const exRe=/(?:^|\n)EXDATE[^\n]*:([^\n]+)/g;let exMatch;while((exMatch=exRe.exec(b))!==null){exMatch[1].split(',').forEach(v=>exdates.push(v.trim()));}
+    if(uid&&!hdr(b,'RECURRENCE-ID')&&skipByUid[uid.val])skipByUid[uid.val].forEach(d=>exdates.push(d));
     const rruleRaw=gv('RRULE');
-    if(rruleRaw){const occ=expandRecurrence(baseStart,baseEnd,rruleRaw,exdates,sm,allDay);occ.forEach(o=>evts.push(o));if(baseStart&&baseStart>=EXPAND_FROM&&baseStart<=EXPAND_TO){const exSet=new Set(exdates.map(d=>{const x=pd(d);return x?x.toDateString():null;}).filter(Boolean));if(!exSet.has(baseStart.toDateString())&&!occ.some(o=>o.start.toDateString()===baseStart.toDateString()))evts.push({sm,start:baseStart,end:baseEnd,allDay,person,color});}}
+    if(rruleRaw){const occ=expandRecurrence(baseStart,baseEnd,rruleRaw,exdates,sm,allDay);occ.forEach(o=>evts.push(o));if(baseStart&&baseStart>=EXPAND_FROM&&baseStart<=EXPAND_TO){const exSet=new Set(exdates.map(d=>{const x=(d instanceof Date)?d:pd(d);return x?x.toDateString():null;}).filter(Boolean));if(!exSet.has(baseStart.toDateString())&&!occ.some(o=>o.start.toDateString()===baseStart.toDateString()))evts.push({sm,start:baseStart,end:baseEnd,allDay,person,color});}}
     else{if(baseStart&&baseStart>=EXPAND_FROM)evts.push({sm,start:baseStart,end:baseEnd,allDay,person,color});}
   });
   return evts;

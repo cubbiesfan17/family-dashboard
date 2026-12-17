@@ -781,20 +781,27 @@ function loadQuote() {
 }
 
 function parseICS(txt) {
-  // --- date parser (unchanged) ---
-  const pd = (v) => {
+  // --- date parser: honors TZID; floating times are treated as America/Chicago ---
+  const tzOffsetMs = (ts, tz) => {
+    const f = new Intl.DateTimeFormat('en-US', {timeZone: tz, hourCycle: 'h23', year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit'});
+    const o = {}; f.formatToParts(new Date(ts)).forEach(x => { o[x.type] = x.value; });
+    return Date.UTC(+o.year, o.month-1, +o.day, +o.hour, +o.minute, +o.second) - Math.floor(ts/1000)*1000;
+  };
+  const zoned = (y, mo, d, h, mi, tz) => {
+    const guess = Date.UTC(y, mo, d, h, mi);
+    let t = guess - tzOffsetMs(guess, tz);
+    t = guess - tzOffsetMs(t, tz);
+    return new Date(t);
+  };
+  const pd = (v, tzid) => {
     if (!v) return null;
     const c = v.replace(/[TZ]/g,'');
-    if (c.length === 8) return new Date(c.slice(0,4), c.slice(4,6)-1, c.slice(6,8));
+    if (c.length === 8) return new Date(+c.slice(0,4), c.slice(4,6)-1, +c.slice(6,8));
     if (v.endsWith('Z')) {
       return new Date(Date.UTC(+c.slice(0,4), c.slice(4,6)-1, +c.slice(6,8), +c.slice(8,10)||0, +c.slice(10,12)||0));
     }
-    const isoStr = c.slice(0,4)+'-'+c.slice(4,6)+'-'+c.slice(6,8)+'T'+(c.slice(8,10)||'00')+':'+(c.slice(10,12)||'00')+':00';
-    try {
-      const chicagoDate = new Date(new Date(isoStr).toLocaleString('en-US', {timeZone:'America/Chicago'}));
-      const offset = new Date(isoStr) - chicagoDate;
-      return new Date(new Date(isoStr).getTime() + offset);
-    } catch { return new Date(isoStr); }
+    try { return zoned(+c.slice(0,4), c.slice(4,6)-1, +c.slice(6,8), +c.slice(8,10)||0, +c.slice(10,12)||0, tzid || 'America/Chicago'); }
+    catch { return zoned(+c.slice(0,4), c.slice(4,6)-1, +c.slice(6,8), +c.slice(8,10)||0, +c.slice(10,12)||0, 'America/Chicago'); }
   };
 
   // Parse RRULE string into an object
@@ -833,7 +840,7 @@ function parseICS(txt) {
     const durMs = (baseEnd && baseStart) ? (baseEnd - baseStart) : 0;
 
     const exSet = new Set((exdates || []).map(d => {
-      const x = pd(d);
+      const x = (d instanceof Date) ? d : pd(d);
       return x ? x.toDateString() : null;
     }).filter(Boolean));
 
@@ -906,20 +913,31 @@ function parseICS(txt) {
   // Unfold long lines (RFC 5545 line folding: CRLF + whitespace = continuation)
   txt = txt.replace(/\r\n[ \t]/g, '').replace(/\r/g, '');
 
-  txt.split('BEGIN:VEVENT').slice(1).forEach(b => {
+  const blocks = txt.split('BEGIN:VEVENT').slice(1);
+  // Pass 1: occurrences of recurring events that were MOVED (separate VEVENT with RECURRENCE-ID)
+  // or CANCELLED. The original slot must be excluded from the series or it keeps showing.
+  const skipByUid = {};
+  const hdr = (b, k) => { const m = b.match(new RegExp('(?:^|\\n)(' + k + '[^:\\n]*):([^\\n]+)', '')); return m ? {params: m[1], val: m[2].trim()} : null; };
+  const tzOf = h => { const m = h && h.params.match(/TZID=([^;:]+)/i); return m ? m[1].replace(/^"|"$/g,'') : null; };
+  blocks.forEach(b => {
+    const uid = hdr(b,'UID'), rid = hdr(b,'RECURRENCE-ID');
+    if (uid && rid) { const d = pd(rid.val, tzOf(rid)); if (d) (skipByUid[uid.val] = skipByUid[uid.val] || []).push(d); }
+  });
+
+  blocks.forEach(b => {
     const gv = k => {
       const m = b.match(new RegExp('(?:^|\\n)' + k + '[^:\\n]*:([^\\n]+)', ''));
       return m ? m[1].trim() : '';
     };
-    // Multi-line safe getter (handles folded lines already unfolded above)
     const sm = gv('SUMMARY');
-    const ds = gv('DTSTART');
-    const de = gv('DTEND');
     if (!sm) return;
+    if (/^CANCELLED$/i.test(gv('STATUS'))) return;
+    const hs = hdr(b,'DTSTART'), he = hdr(b,'DTEND');
+    const ds = hs ? hs.val : '', de = he ? he.val : '';
 
     const allDay = ds.replace(/[^0-9]/g,'').length === 8;
-    const baseStart = pd(ds);
-    const baseEnd   = pd(de);
+    const baseStart = pd(ds, tzOf(hs));
+    const baseEnd   = pd(de, tzOf(he) || tzOf(hs));
 
     // Collect EXDATEs (may be multiple lines)
     const exdates = [];
@@ -928,6 +946,9 @@ function parseICS(txt) {
     while ((exMatch = exRe.exec(b)) !== null) {
       exMatch[1].split(',').forEach(v => exdates.push(v.trim()));
     }
+
+    const uidH = hdr(b,'UID');
+    if (uidH && !hdr(b,'RECURRENCE-ID') && skipByUid[uidH.val]) skipByUid[uidH.val].forEach(d => exdates.push(d));
 
     // Get RRULE
     const rruleRaw = gv('RRULE');
@@ -939,7 +960,7 @@ function parseICS(txt) {
       // Also always include the base event if it falls in window (some servers omit it from expansions)
       if (baseStart && baseStart >= EXPAND_FROM && baseStart <= EXPAND_TO) {
         const baseDateStr = baseStart.toDateString();
-        const exSet = new Set(exdates.map(d => { const x = pd(d); return x ? x.toDateString() : null; }).filter(Boolean));
+        const exSet = new Set(exdates.map(d => { const x = (d instanceof Date) ? d : pd(d); return x ? x.toDateString() : null; }).filter(Boolean));
         if (!exSet.has(baseDateStr) && !occurrences.some(o => o.start.toDateString() === baseDateStr)) {
           evts.push({ sm, start: baseStart, end: baseEnd, allDay });
         }
